@@ -1776,3 +1776,130 @@ def test_gemini_implicit_caching_cost_calculation():
     )
 
     print("✅ Issue #16341 fix verified: Gemini implicit caching cost calculated correctly")
+
+
+def test_openrouter_custom_pricing_cache_discount():
+    """
+    Test that custom pricing with cache discounts is used instead of
+    the provider-reported cost from OpenRouter.
+
+    When model_info specifies cache_read_input_token_cost and
+    cache_creation_input_token_cost, these should be used for cost
+    calculation instead of the cost reported by OpenRouter in the
+    response headers.
+    """
+    os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+    litellm.model_cost = litellm.get_model_cost_map(url="")
+
+    from litellm import Choices, Message, Router
+
+    # Set up router with custom cache pricing (matching the user's config)
+    router = Router(
+        model_list=[
+            {
+                "model_name": "anthropic/claude-opus-4.6",
+                "litellm_params": {
+                    "model": "openrouter/anthropic/claude-opus-4.6",
+                    "api_key": "test_api_key",
+                },
+                "model_info": {
+                    "id": "test-openrouter-opus-cache-id",
+                    "input_cost_per_token": 0.000005,
+                    "output_cost_per_token": 0.000025,
+                    "cache_read_input_token_cost": 0.0000005,
+                    "cache_creation_input_token_cost": 0.00000625,
+                },
+            },
+        ]
+    )
+
+    # Verify the model_info was registered with cache pricing
+    model_info = litellm.model_cost.get("test-openrouter-opus-cache-id")
+    assert model_info is not None
+    assert model_info["cache_read_input_token_cost"] == 0.0000005
+    assert model_info["cache_creation_input_token_cost"] == 0.00000625
+
+    # Simulate an OpenRouter response with provider-reported cost
+    # and cache tokens in usage
+    mock_response = ModelResponse(
+        id="gen-test-123",
+        choices=[
+            Choices(
+                finish_reason="stop",
+                index=0,
+                message=Message(content="Hello!", role="assistant"),
+            )
+        ],
+        created=1234567890,
+        model="openrouter/anthropic/claude-opus-4.6",
+        usage=Usage(
+            prompt_tokens=1000,
+            completion_tokens=100,
+            total_tokens=1100,
+            prompt_tokens_details=PromptTokensDetailsWrapper(
+                cached_tokens=800,
+                text_tokens=100,
+            ),
+            cache_creation_input_tokens=100,
+        ),
+    )
+
+    # Set a provider-reported cost (e.g., from OpenRouter's usage.cost)
+    # This is what OpenRouter returns - it doesn't account for custom pricing
+    openrouter_reported_cost = 0.009  # some cost from OpenRouter
+    mock_response._hidden_params = {
+        "additional_headers": {
+            "llm_provider-x-litellm-response-cost": openrouter_reported_cost
+        }
+    }
+
+    # Calculate cost with custom_pricing=True (as the router would)
+    cost_with_custom_pricing = response_cost_calculator(
+        response_object=mock_response,
+        model="openrouter/anthropic/claude-opus-4.6",
+        custom_llm_provider="openrouter",
+        call_type="completion",
+        optional_params={},
+        custom_pricing=True,
+        router_model_id="test-openrouter-opus-cache-id",
+    )
+
+    # Calculate cost without custom_pricing (should use provider cost)
+    cost_without_custom_pricing = response_cost_calculator(
+        response_object=mock_response,
+        model="openrouter/anthropic/claude-opus-4.6",
+        custom_llm_provider="openrouter",
+        call_type="completion",
+        optional_params={},
+        custom_pricing=False,
+    )
+
+    # Without custom pricing, it should use the provider-reported cost
+    assert cost_without_custom_pricing == openrouter_reported_cost, (
+        f"Without custom pricing, should use provider cost. "
+        f"Got {cost_without_custom_pricing}, expected {openrouter_reported_cost}"
+    )
+
+    # With custom pricing, it should NOT use the provider-reported cost
+    assert cost_with_custom_pricing != openrouter_reported_cost, (
+        f"With custom pricing, should NOT use provider cost. "
+        f"Got {cost_with_custom_pricing}, but provider cost was {openrouter_reported_cost}"
+    )
+
+    # Verify the custom cost reflects the cache discount
+    # Expected: text_tokens(100) * input_cost(0.000005)
+    #         + cached_tokens(800) * cache_read_cost(0.0000005)
+    #         + cache_creation_tokens(100) * cache_creation_cost(0.00000625)
+    #         + completion_tokens(100) * output_cost(0.000025)
+    expected_input_cost = (
+        100 * 0.000005  # text tokens
+        + 800 * 0.0000005  # cache read tokens (discounted)
+        + 100 * 0.00000625  # cache creation tokens
+    )
+    expected_output_cost = 100 * 0.000025
+    expected_total = expected_input_cost + expected_output_cost
+
+    assert abs(cost_with_custom_pricing - expected_total) < 1e-10, (
+        f"Custom pricing cost mismatch. Got {cost_with_custom_pricing}, "
+        f"expected {expected_total}"
+    )

@@ -1559,11 +1559,15 @@ def response_cost_calculator(
             if isinstance(response_object, BaseModel):
                 if hasattr(response_object, "_hidden_params"):
                     response_object._hidden_params["optional_params"] = optional_params
-                    provider_response_cost = get_response_cost_from_hidden_params(
-                        response_object._hidden_params
-                    )
-                    if provider_response_cost is not None:
-                        return provider_response_cost
+                    # When custom_pricing is True (user specified pricing in model_info),
+                    # skip the provider-reported cost so custom cost calculation
+                    # (including cache token discounts) is used instead.
+                    if not custom_pricing:
+                        provider_response_cost = get_response_cost_from_hidden_params(
+                            response_object._hidden_params
+                        )
+                        if provider_response_cost is not None:
+                            return provider_response_cost
 
             response_cost = completion_cost(
                 completion_response=response_object,
