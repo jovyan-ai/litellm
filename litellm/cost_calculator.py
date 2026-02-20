@@ -1478,6 +1478,28 @@ def completion_cost(  # noqa: PLR0915
         raise e
 
 
+def _response_has_cache_tokens(
+    response_object: Any,
+) -> bool:
+    """Check if the response usage contains cache tokens (read or creation)."""
+    if not isinstance(response_object, BaseModel):
+        return False
+    usage = getattr(response_object, "usage", None)
+    if usage is None:
+        return False
+    prompt_details = getattr(usage, "prompt_tokens_details", None)
+    if prompt_details is not None:
+        if getattr(prompt_details, "cached_tokens", 0) or 0 > 0:
+            return True
+        if getattr(prompt_details, "cache_creation_tokens", 0) or 0 > 0:
+            return True
+    if getattr(usage, "_cache_read_input_tokens", 0) or 0 > 0:
+        return True
+    if getattr(usage, "_cache_creation_input_tokens", 0) or 0 > 0:
+        return True
+    return False
+
+
 def get_response_cost_from_hidden_params(
     hidden_params: Union[dict, BaseModel],
 ) -> Optional[float]:
@@ -1559,10 +1581,14 @@ def response_cost_calculator(
             if isinstance(response_object, BaseModel):
                 if hasattr(response_object, "_hidden_params"):
                     response_object._hidden_params["optional_params"] = optional_params
-                    # When custom_pricing is True (user specified pricing in model_info),
-                    # skip the provider-reported cost so custom cost calculation
-                    # (including cache token discounts) is used instead.
-                    if not custom_pricing:
+                    # Skip the provider-reported cost when:
+                    # 1. custom_pricing is True (user specified pricing in model_info)
+                    # 2. Response has cache tokens - provider-reported costs
+                    #    (e.g. from OpenRouter) often don't account for cache
+                    #    discounts, so litellm's own calculation is more accurate.
+                    if not custom_pricing and not _response_has_cache_tokens(
+                        response_object
+                    ):
                         provider_response_cost = get_response_cost_from_hidden_params(
                             response_object._hidden_params
                         )

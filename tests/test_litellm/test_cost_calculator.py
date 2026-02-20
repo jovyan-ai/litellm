@@ -1864,22 +1864,6 @@ def test_openrouter_custom_pricing_cache_discount():
         router_model_id="test-openrouter-opus-cache-id",
     )
 
-    # Calculate cost without custom_pricing (should use provider cost)
-    cost_without_custom_pricing = response_cost_calculator(
-        response_object=mock_response,
-        model="openrouter/anthropic/claude-opus-4.6",
-        custom_llm_provider="openrouter",
-        call_type="completion",
-        optional_params={},
-        custom_pricing=False,
-    )
-
-    # Without custom pricing, it should use the provider-reported cost
-    assert cost_without_custom_pricing == openrouter_reported_cost, (
-        f"Without custom pricing, should use provider cost. "
-        f"Got {cost_without_custom_pricing}, expected {openrouter_reported_cost}"
-    )
-
     # With custom pricing, it should NOT use the provider-reported cost
     assert cost_with_custom_pricing != openrouter_reported_cost, (
         f"With custom pricing, should NOT use provider cost. "
@@ -1902,4 +1886,142 @@ def test_openrouter_custom_pricing_cache_discount():
     assert abs(cost_with_custom_pricing - expected_total) < 1e-10, (
         f"Custom pricing cost mismatch. Got {cost_with_custom_pricing}, "
         f"expected {expected_total}"
+    )
+
+
+def test_provider_cost_skipped_when_cache_tokens_present():
+    """
+    Test that the provider-reported cost is skipped when the response
+    contains cache tokens, even without custom_pricing.
+
+    Provider-reported costs (e.g., from OpenRouter) may not properly
+    account for cache discounts. When cache tokens are present, litellm
+    should calculate the cost itself using its model cost map.
+    """
+    os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+    litellm.model_cost = litellm.get_model_cost_map(url="")
+
+    from litellm import Choices, Message
+
+    # Verify the model exists in the cost map with cache pricing
+    model_info = litellm.model_cost.get("openrouter/anthropic/claude-opus-4.6")
+    assert model_info is not None, (
+        "openrouter/anthropic/claude-opus-4.6 should be in model cost map"
+    )
+    assert model_info.get("cache_read_input_token_cost") is not None
+    assert model_info.get("cache_creation_input_token_cost") is not None
+
+    # Response with cache tokens and a provider-reported cost
+    mock_response = ModelResponse(
+        id="gen-test-456",
+        choices=[
+            Choices(
+                finish_reason="stop",
+                index=0,
+                message=Message(content="Hello!", role="assistant"),
+            )
+        ],
+        created=1234567890,
+        model="openrouter/anthropic/claude-opus-4.6",
+        usage=Usage(
+            prompt_tokens=1000,
+            completion_tokens=100,
+            total_tokens=1100,
+            prompt_tokens_details=PromptTokensDetailsWrapper(
+                cached_tokens=800,
+                text_tokens=100,
+            ),
+            cache_creation_input_tokens=100,
+        ),
+    )
+
+    # Provider cost that doesn't account for cache discounts
+    wrong_provider_cost = 0.009
+    mock_response._hidden_params = {
+        "additional_headers": {
+            "llm_provider-x-litellm-response-cost": wrong_provider_cost
+        }
+    }
+
+    # Without custom pricing, but with cache tokens present,
+    # litellm should still calculate cost itself (not use provider cost)
+    cost = response_cost_calculator(
+        response_object=mock_response,
+        model="openrouter/anthropic/claude-opus-4.6",
+        custom_llm_provider="openrouter",
+        call_type="completion",
+        optional_params={},
+        custom_pricing=False,
+    )
+
+    # Should NOT use the provider-reported cost
+    assert cost != wrong_provider_cost, (
+        f"When cache tokens are present, should not use provider cost. "
+        f"Got {cost}, which equals the wrong provider cost {wrong_provider_cost}"
+    )
+
+    # The calculated cost should reflect cache discounts
+    expected_input_cost = (
+        100 * model_info["input_cost_per_token"]  # text tokens
+        + 800 * model_info["cache_read_input_token_cost"]  # cache read (discounted)
+        + 100 * model_info["cache_creation_input_token_cost"]  # cache creation
+    )
+    expected_output_cost = 100 * model_info["output_cost_per_token"]
+    expected_total = expected_input_cost + expected_output_cost
+
+    assert abs(cost - expected_total) < 1e-10, (
+        f"Cost mismatch. Got {cost}, expected {expected_total}. "
+        f"Cache tokens may not be getting discounted pricing."
+    )
+
+
+def test_provider_cost_used_when_no_cache_tokens():
+    """
+    Test that the provider-reported cost IS used when there are no
+    cache tokens (normal non-caching scenario).
+    """
+    os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+    litellm.model_cost = litellm.get_model_cost_map(url="")
+
+    from litellm import Choices, Message
+
+    # Response WITHOUT cache tokens
+    mock_response = ModelResponse(
+        id="gen-test-789",
+        choices=[
+            Choices(
+                finish_reason="stop",
+                index=0,
+                message=Message(content="Hello!", role="assistant"),
+            )
+        ],
+        created=1234567890,
+        model="openrouter/anthropic/claude-opus-4.6",
+        usage=Usage(
+            prompt_tokens=100,
+            completion_tokens=50,
+            total_tokens=150,
+        ),
+    )
+
+    provider_cost = 0.00375
+    mock_response._hidden_params = {
+        "additional_headers": {
+            "llm_provider-x-litellm-response-cost": provider_cost
+        }
+    }
+
+    # Without cache tokens, provider cost should be used
+    cost = response_cost_calculator(
+        response_object=mock_response,
+        model="openrouter/anthropic/claude-opus-4.6",
+        custom_llm_provider="openrouter",
+        call_type="completion",
+        optional_params={},
+        custom_pricing=False,
+    )
+
+    assert cost == provider_cost, (
+        f"Without cache tokens, should use provider cost. "
+        f"Got {cost}, expected {provider_cost}"
     )
